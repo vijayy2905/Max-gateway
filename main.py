@@ -22,7 +22,6 @@ from cryptography.fernet import Fernet
 
 app = FastAPI(title="Max Gateway API")
 
-# allow_credentials=False with allow_origins=["*"] prevents iOS Safari "Load failed" CORS blocks
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -38,6 +37,7 @@ APPS_SCRIPT_URL = os.environ.get("APPS_SCRIPT_URL", "").strip()
 cipher = Fernet(FERNET_KEY.encode())
 
 IST = timezone(timedelta(hours=5, minutes=30))
+ORDER_EXPIRY_MINUTES = 10
 
 TXN_PATTERN = re.compile(r"\b(FMPIB[A-Z0-9]{6,18}|\d{12})\b", re.IGNORECASE)
 AMT_PATTERN = re.compile(r"(?:₹|Rs\.?|INR)\s*([0-9,]+(?:\.[0-9]{1,2})?)", re.IGNORECASE)
@@ -60,30 +60,50 @@ def get_db():
         yield conn
 
 
+def ensure_otp_table(conn):
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS otp_codes (
+            email TEXT PRIMARY KEY,
+            otp_hash TEXT NOT NULL,
+            expires_at TIMESTAMPTZ NOT NULL,
+            created_at TIMESTAMPTZ DEFAULT NOW()
+        );
+        """
+    )
+
+
 def ensure_schema():
-    """Safely add optional columns and OTP table if they do not exist yet in Neon."""
+    """Safely add optional columns and OTP table in Neon."""
     try:
         with psycopg.connect(DATABASE_URL) as conn:
             conn.execute("ALTER TABLE merchants ADD COLUMN IF NOT EXISTS dashboard_token_hash TEXT;")
+            conn.execute("ALTER TABLE merchants ADD COLUMN IF NOT EXISTS avatar_url TEXT;")
             conn.execute("ALTER TABLE transactions ADD COLUMN IF NOT EXISTS note TEXT;")
             conn.execute("ALTER TABLE merchants ADD COLUMN IF NOT EXISTS alert_login_ip BOOLEAN DEFAULT TRUE;")
             conn.execute("ALTER TABLE merchants ADD COLUMN IF NOT EXISTS alert_payment_verified BOOLEAN DEFAULT TRUE;")
             conn.execute("ALTER TABLE merchants ADD COLUMN IF NOT EXISTS alert_security_change BOOLEAN DEFAULT TRUE;")
-            conn.execute(
-                """
-                CREATE TABLE IF NOT EXISTS otp_codes (
-                    email TEXT PRIMARY KEY,
-                    otp_hash TEXT NOT NULL,
-                    expires_at TIMESTAMPTZ NOT NULL
-                );
-                """
-            )
+            ensure_otp_table(conn)
             conn.commit()
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[schema_warning] {exc}")
 
 
 ensure_schema()
+
+
+def expire_stale_orders(conn):
+    """Automatically mark unpaid pending orders older than 10 minutes as expired."""
+    conn.execute(
+        """
+        UPDATE transactions
+        SET status = 'expired'
+        WHERE status = 'pending'
+          AND created_at < NOW() - (%s * INTERVAL '1 minute')
+        """,
+        (ORDER_EXPIRY_MINUTES,),
+    )
+    conn.commit()
 
 
 def hash_token(val: str) -> str:
@@ -125,6 +145,7 @@ def serialize_merchant(row: dict, api_key: str | None = None) -> dict:
         "store_name": row["store_name"],
         "email": row["email"],
         "upi_id": row["upi_id"] or "",
+        "avatar_url": row.get("avatar_url") or "",
         "gmail_address": row["gmail_address"] or "",
         "gmail_email": row["gmail_address"] or "",
         "gmail_connected": bool(row["gmail_address"] and row["encrypted_app_password"]),
@@ -157,14 +178,14 @@ def get_current_merchant(authorization: str = Header(None), conn=Depends(get_db)
 
 
 # =========================================================================
-# GOOGLE APPS SCRIPT EMAIL & OTP RELAY (Server-Side Only)
+# GOOGLE APPS SCRIPT EMAIL & OTP RELAY
 # =========================================================================
 def send_apps_script_alert(alert_type: str, to_email: str, extra: dict | None = None) -> bool:
     if not APPS_SCRIPT_URL or not to_email:
         return False
 
     payload = {
-        "type": alert_type,       # "otp", "login_ip", "payment_verified", "security_change"
+        "type": alert_type,
         "action": alert_type,
         "to": to_email,
         "email": to_email,
@@ -179,7 +200,7 @@ def send_apps_script_alert(alert_type: str, to_email: str, extra: dict | None = 
         headers={"Content-Type": "application/json"},
         method="POST",
     )
-    with urlopen(req, timeout=12) as resp:
+    with urlopen(req, timeout=14) as resp:
         return 200 <= resp.status < 400
 
 
@@ -226,6 +247,7 @@ def clean_email_text(msg: email.message.Message) -> str:
         if payload:
             parts.append(payload.decode(errors="ignore"))
     raw = html.unescape("\n".join(parts))
+    raw = re.sub(r"<style[\s\S]*?</style>", " ", raw, flags=re.IGNORECASE)
     return re.sub(r"<[^>]+>", " ", raw)
 
 
@@ -252,7 +274,7 @@ class SendOtpReq(BaseModel):
 
 class VerifyOtpReq(BaseModel):
     email: str
-    otp: str
+    otp: str | int
 
 
 class ImapConfigReq(BaseModel):
@@ -285,6 +307,7 @@ class ProfileUpdateReq(BaseModel):
     store_name: str | None = None
     email: str | None = None
     upi_id: str | None = None
+    avatar_url: str | None = None
     current_password: str | None = None
     new_password: str | None = None
     alert_login_ip: bool | None = None
@@ -324,7 +347,7 @@ def health():
 
 
 # =========================================================================
-# AUTHENTICATION & SERVER-SIDE OTP
+# AUTHENTICATION & SERVER-SIDE OTP (NEON PERSISTED)
 # =========================================================================
 @app.post("/v1/auth/register")
 def register(req: RegisterReq, conn=Depends(get_db)):
@@ -382,7 +405,6 @@ def login(req: LoginReq, request: Request, bg: BackgroundTasks, conn=Depends(get
     )
     conn.commit()
 
-    # Fire Login & New IP Email Alert in background if enabled
     login_alert_on = True if row.get("alert_login_ip") is None else bool(row["alert_login_ip"])
     if login_alert_on:
         ip, device = get_client_meta(request)
@@ -390,11 +412,7 @@ def login(req: LoginReq, request: Request, bg: BackgroundTasks, conn=Depends(get
             send_apps_script_alert_safe,
             "login_ip",
             row["email"],
-            {
-                "store_name": row["store_name"],
-                "ip": ip,
-                "device": device,
-            },
+            {"store_name": row["store_name"], "ip": ip, "device": device},
         )
 
     merchant_data = serialize_merchant(row)
@@ -415,16 +433,27 @@ def send_login_otp(req: SendOtpReq, request: Request, conn=Depends(get_db)):
     if not APPS_SCRIPT_URL:
         raise HTTPException(status_code=503, detail="Mail relay not configured on server")
 
+    ensure_otp_table(conn)
+    now_utc = datetime.now(timezone.utc)
+
+    # Prevent duplicate button-taps/retries within 60s from overwriting an active OTP in Neon
+    existing = conn.execute("SELECT expires_at FROM otp_codes WHERE email = %s", (clean_email,)).fetchone()
+    if existing and existing["expires_at"] > now_utc + timedelta(minutes=4):
+        return {"sent": True, "message": "6-digit code already sent to your Gmail. Check your inbox."}
+
     otp_code = f"{secrets.randbelow(900000) + 100000}"
-    expires_at = datetime.now(timezone.utc) + timedelta(minutes=5)
+    expires_at = now_utc + timedelta(minutes=5)
+
     conn.execute(
         """
-        INSERT INTO otp_codes (email, otp_hash, expires_at)
-        VALUES (%s, %s, %s)
+        INSERT INTO otp_codes (email, otp_hash, expires_at, created_at)
+        VALUES (%s, %s, %s, %s)
         ON CONFLICT (email) DO UPDATE
-        SET otp_hash = EXCLUDED.otp_hash, expires_at = EXCLUDED.expires_at
+        SET otp_hash = EXCLUDED.otp_hash,
+            expires_at = EXCLUDED.expires_at,
+            created_at = EXCLUDED.created_at
         """,
-        (clean_email, hash_token(otp_code), expires_at),
+        (clean_email, hash_token(otp_code), expires_at, now_utc),
     )
     conn.commit()
 
@@ -451,10 +480,15 @@ def send_login_otp(req: SendOtpReq, request: Request, conn=Depends(get_db)):
 @app.post("/v1/auth/verify-otp")
 def verify_login_otp(req: VerifyOtpReq, request: Request, bg: BackgroundTasks, conn=Depends(get_db)):
     clean_email = req.email.strip().lower()
+    clean_otp = re.sub(r"\D", "", str(req.otp or ""))
+    if len(clean_otp) != 6:
+        raise HTTPException(status_code=400, detail="Enter a valid 6-digit verification code")
+
+    ensure_otp_table(conn)
     otp_record = conn.execute("SELECT * FROM otp_codes WHERE email = %s", (clean_email,)).fetchone()
     if not otp_record or datetime.now(timezone.utc) > otp_record["expires_at"]:
         raise HTTPException(status_code=400, detail="Verification code expired. Request a new code.")
-    if not hmac.compare_digest(otp_record["otp_hash"], hash_token(req.otp.strip())):
+    if not hmac.compare_digest(otp_record["otp_hash"], hash_token(clean_otp)):
         raise HTTPException(status_code=401, detail="Invalid 6-digit verification code")
 
     conn.execute("DELETE FROM otp_codes WHERE email = %s", (clean_email,))
@@ -500,7 +534,7 @@ def rotate_api_key(merchant=Depends(get_current_merchant), conn=Depends(get_db))
 
 
 # =========================================================================
-# MERCHANT PROFILE, EMAIL ALERTS, GMAIL IMAP & WEBHOOKS
+# MERCHANT PROFILE, PHOTO, EMAIL ALERTS, GMAIL IMAP & WEBHOOKS
 # =========================================================================
 @app.get("/v1/merchant/profile")
 def get_profile(merchant=Depends(get_current_merchant)):
@@ -545,6 +579,7 @@ def update_profile(
     store_name = (req.store_name or merchant["store_name"]).strip()
     new_email = (req.email or merchant["email"]).strip().lower()
     upi_id = (req.upi_id if req.upi_id is not None else (merchant["upi_id"] or "")).strip()
+    avatar_url = (req.avatar_url if req.avatar_url is not None else (merchant.get("avatar_url") or "")).strip()
     alert_login_ip = req.alert_login_ip if req.alert_login_ip is not None else (
         True if merchant.get("alert_login_ip") is None else bool(merchant["alert_login_ip"])
     )
@@ -562,6 +597,7 @@ def update_profile(
             SET store_name = %s,
                 email = %s,
                 upi_id = %s,
+                avatar_url = %s,
                 alert_login_ip = %s,
                 alert_payment_verified = %s,
                 alert_security_change = %s
@@ -572,6 +608,7 @@ def update_profile(
                 store_name,
                 new_email,
                 upi_id,
+                avatar_url or None,
                 alert_login_ip,
                 alert_payment_verified,
                 alert_security_change,
@@ -699,12 +736,14 @@ def save_or_test_webhook(req: WebhookConfigReq, merchant=Depends(get_current_mer
 
 
 # =========================================================================
-# ORDERS & VERIFICATION
+# ORDERS & VERIFICATION (WITH 10-MINUTE AUTO EXPIRY)
 # =========================================================================
 @app.post("/v1/orders")
 def create_order(req: CreateOrderReq, merchant=Depends(get_current_merchant), conn=Depends(get_db)):
     if not merchant["upi_id"]:
         raise HTTPException(status_code=400, detail="Configure your receiving UPI ID first in Gmail & UPI")
+
+    expire_stale_orders(conn)
 
     order_id = req.order_id or ("ORD_" + secrets.token_hex(4).upper())
     customer_ref = req.customer_ref or req.customer_name
@@ -724,6 +763,7 @@ def create_order(req: CreateOrderReq, merchant=Depends(get_current_merchant), co
         conn.rollback()
         raise HTTPException(status_code=409, detail="Order ID already exists")
 
+    expires_at = row["created_at"] + timedelta(minutes=ORDER_EXPIRY_MINUTES)
     upi_intent = (
         f"upi://pay?pa={quote(merchant['upi_id'])}"
         f"&pn={quote(merchant['store_name'])}"
@@ -732,8 +772,10 @@ def create_order(req: CreateOrderReq, merchant=Depends(get_current_merchant), co
     checkout_url = f"{FRONTEND_URL}/?order_id={quote(order_id)}"
     return {
         **row,
+        "expires_at": expires_at.isoformat(),
         "upi_id": merchant["upi_id"],
         "store_name": merchant["store_name"],
+        "avatar_url": merchant.get("avatar_url") or "",
         "upi_intent": upi_intent,
         "checkout_url": checkout_url,
     }
@@ -745,6 +787,8 @@ def _check_and_verify_order(
     bg: BackgroundTasks,
     conn,
 ):
+    expire_stale_orders(conn)
+
     order = conn.execute("SELECT * FROM transactions WHERE order_id = %s", (order_id,)).fetchone()
     if not order:
         raise HTTPException(status_code=404, detail="Order not found")
@@ -754,6 +798,8 @@ def _check_and_verify_order(
         raise HTTPException(status_code=404, detail="Merchant not found")
 
     upi_id = merchant["upi_id"] or ""
+    avatar_url = merchant.get("avatar_url") or ""
+    expires_at = order["created_at"] + timedelta(minutes=ORDER_EXPIRY_MINUTES)
     upi_intent = (
         f"upi://pay?pa={quote(upi_id)}"
         f"&pn={quote(merchant['store_name'])}"
@@ -767,11 +813,28 @@ def _check_and_verify_order(
             "order_id": order_id,
             "amount": float(order["amount"]),
             "store_name": merchant["store_name"],
+            "avatar_url": avatar_url,
             "upi_id": upi_id,
             "upi_intent": upi_intent,
             "txn_ref_id": order["txn_ref_id"],
             "utr": order["txn_ref_id"],
             "reference_id": order["txn_ref_id"],
+        }
+
+    # Enforce 10-minute expiration
+    if order["status"] in ("expired", "failed") or datetime.now(timezone.utc) > expires_at:
+        if order["status"] == "pending":
+            conn.execute("UPDATE transactions SET status = 'expired' WHERE id = %s", (order["id"],))
+            conn.commit()
+        return {
+            "status": "expired",
+            "payment_status": "expired",
+            "order_id": order_id,
+            "amount": float(order["amount"]),
+            "store_name": merchant["store_name"],
+            "avatar_url": avatar_url,
+            "upi_id": upi_id,
+            "message": "Order expired after 10 minutes without payment",
         }
 
     if not raw_ref or not raw_ref.strip():
@@ -781,8 +844,10 @@ def _check_and_verify_order(
             "order_id": order_id,
             "amount": float(order["amount"]),
             "store_name": merchant["store_name"],
+            "avatar_url": avatar_url,
             "upi_id": upi_id,
             "upi_intent": upi_intent,
+            "expires_at": expires_at.isoformat(),
         }
 
     ref_clean = raw_ref.strip().upper()
@@ -803,6 +868,8 @@ def _check_and_verify_order(
     expected_amount = Decimal(str(order["amount"])).quantize(Decimal("0.01"))
     min_email_time = order["created_at"] - timedelta(minutes=5)
 
+    mail = None
+    matched = False
     try:
         mail = imaplib.IMAP4_SSL("imap.gmail.com", 993, timeout=15)
         mail.login(merchant["gmail_address"], app_pw)
@@ -814,7 +881,6 @@ def _check_and_verify_order(
             _, msgs = mail.search(None, "ALL")
             msg_ids = (msgs[0] or b"").split()[-15:]
 
-        matched = False
         for num in reversed(msg_ids[-15:]):
             _, data = mail.fetch(num, "(RFC822)")
             if not data or not data[0]:
@@ -848,9 +914,14 @@ def _check_and_verify_order(
             if expected_amount in found_amounts:
                 matched = True
                 break
-        mail.logout()
     except Exception as exc:
         raise HTTPException(status_code=502, detail=f"IMAP check failed: {exc}")
+    finally:
+        if mail:
+            try:
+                mail.logout()
+            except Exception:
+                pass
 
     if not matched:
         return {
@@ -872,6 +943,17 @@ def _check_and_verify_order(
         conn.commit()
     except psycopg.errors.UniqueViolation:
         conn.rollback()
+        recheck = conn.execute("SELECT * FROM transactions WHERE order_id = %s", (order_id,)).fetchone()
+        if recheck and recheck["status"] == "paid":
+            return {
+                "status": "paid",
+                "payment_status": "paid",
+                "order_id": order_id,
+                "amount": float(expected_amount),
+                "txn_ref_id": recheck["txn_ref_id"],
+                "utr": recheck["txn_ref_id"],
+                "reference_id": recheck["txn_ref_id"],
+            }
         raise HTTPException(status_code=409, detail="Transaction ID already used")
 
     rail = "fampay_wallet" if ref_clean.startswith("FMPIB") else "upi_npci"
@@ -891,7 +973,6 @@ def _check_and_verify_order(
     if merchant.get("webhook_url") and merchant.get("webhook_secret"):
         bg.add_task(send_webhook_safe, merchant["webhook_url"], merchant["webhook_secret"], result)
 
-    # Fire Payment Verified Email Alert in background if enabled
     pay_alert_on = True if merchant.get("alert_payment_verified") is None else bool(merchant["alert_payment_verified"])
     if pay_alert_on:
         bg.add_task(
@@ -925,6 +1006,7 @@ def verify_order(order_id: str, req: VerifyOrderReq, bg: BackgroundTasks, conn=D
 
 @app.get("/v1/transactions")
 def list_transactions(merchant=Depends(get_current_merchant), conn=Depends(get_db)):
+    expire_stale_orders(conn)
     rows = conn.execute(
         """
         SELECT order_id, amount, customer_ref, note, txn_ref_id, status, paid_at, created_at
