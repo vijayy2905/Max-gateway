@@ -128,7 +128,7 @@ def format_mid(merchant_id: int) -> str:
 
 
 def now_ist_str() -> str:
-    return datetime.now(IST).strftime("%d %b %Y at %I:%M %p IST")
+    return datetime.now(IST).strftime("%d %b %Y, %I:%M %p IST")
 
 
 def get_client_meta(request: Request) -> tuple[str, str]:
@@ -201,6 +201,13 @@ def send_apps_script_alert(alert_type: str, to_email: str, extra: dict | None = 
         method="POST",
     )
     with urlopen(req, timeout=14) as resp:
+        raw = resp.read().decode("utf-8", errors="ignore")
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed.get("success") is False:
+                raise RuntimeError(parsed.get("error", "Apps Script relay error"))
+        except json.JSONDecodeError:
+            pass
         return 200 <= resp.status < 400
 
 
@@ -981,11 +988,14 @@ def _check_and_verify_order(
             merchant["email"],
             {
                 "store_name": merchant["store_name"],
+                "upi_id": merchant["upi_id"] or "",
+                "mid": format_mid(merchant["id"]),
                 "order_id": order_id,
                 "amount": float(expected_amount),
                 "rail": rail,
                 "utr": ref_clean,
                 "reference_id": ref_clean,
+                "note": order.get("note") or "",
                 "customer_ref": order["customer_ref"] or "",
             },
         )
